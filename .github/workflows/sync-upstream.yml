@@ -1,0 +1,62 @@
+name: Sync upstream and trigger release
+
+on:
+  schedule:
+    # 每 6 小时检查一次上游（UTC 时间，避开整点拥堵）
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Merge upstream/master
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          BEFORE=$(git rev-parse HEAD)
+          git remote add upstream https://github.com/traviscross/mtr.git 2>/dev/null || true
+          git fetch upstream master
+
+          if git merge --no-ff upstream/master -m "Merge upstream/master into master"; then
+            echo "Merge succeeded."
+          else
+            UNMERGED=$(git ls-files -u | awk '{print $4}' | sort -u)
+            if [ "$UNMERGED" = ".github/workflows/test.yaml" ]; then
+              echo "Keeping local deletion of .github/workflows/test.yaml"
+              git rm -f .github/workflows/test.yaml
+              git commit --no-edit
+            else
+              git merge --abort
+              echo "::error::Merge conflict in files other than test.yaml. Please resolve manually."
+              exit 1
+            fi
+          fi
+
+          AFTER=$(git rev-parse HEAD)
+          if [ "$BEFORE" = "$AFTER" ]; then
+            echo "Already up to date."
+            echo "changed=false" >> $GITHUB_OUTPUT
+          else
+            git push origin master
+            echo "changed=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Trigger build and release
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run build-mtr-x64.yml --ref master
