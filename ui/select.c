@@ -28,6 +28,7 @@
 #include <string.h>
 #include <math.h>
 #include <errno.h>
+#include <signal.h>
 #ifdef HAVE_ERROR_H
 #include <error.h>
 #else
@@ -42,6 +43,15 @@
 #include "select.h"
 
 #define MIN_DISPLAY_REDRAW_USEC 100000
+
+static volatile sig_atomic_t interrupted;
+
+static void interrupt_handler(
+    int signum ATTRIBUTE_UNUSED)
+{
+    interrupted = 1;
+}
+
 
 static int timeval_after_or_equal(
     const struct timeval *a,
@@ -62,6 +72,21 @@ static void timeval_add_usec(
     timeval->tv_usec += usec;
     timeval->tv_sec += timeval->tv_usec / 1000000;
     timeval->tv_usec %= 1000000;
+}
+
+/* Repaint after activity at up to 10 Hz. Between events the curses
+ * screen only needs a repaint when its displayed clock changes. */
+static struct timeval redraw_deadline(
+    struct timeval last_redraw, int idle_curses)
+{
+    time_t clock_tick = last_redraw.tv_sec + 1;
+
+    timeval_add_usec(&last_redraw, MIN_DISPLAY_REDRAW_USEC);
+    if (idle_curses && last_redraw.tv_sec < clock_tick) {
+        last_redraw.tv_sec = clock_tick;
+        last_redraw.tv_usec = 0;
+    }
+    return last_redraw;
 }
 
 static void timeval_subtract(
@@ -106,19 +131,32 @@ void select_loop(
     int paused = 0;
     struct timeval lasttime, thistime, selecttime;
     struct timeval startgrace;
-    struct timeval nextredraw;
+    struct timeval last_redraw = {0, 0};
+#ifdef HAVE_CURSES
+    const int curses_display = ctl->DisplayMode == DisplayCurses;
+#else
+    const int curses_display = 0;
+#endif
+    int display_changed = 1;
     int dt;
     int rv;
     int graceperiod = 0;
     struct timeval intervaltime;
     static double dnsinterval = 0;
 
+    interrupted = 0;
+    signal(SIGINT, interrupt_handler);
+
     memset(&startgrace, 0, sizeof(startgrace));
 
     gettimeofday(&lasttime, NULL);
-    nextredraw = lasttime;
 
     while (1) {
+        if (interrupted) {
+            ctl->Interrupted = 1;
+            return;
+        }
+
         dt = calc_deltatime(ctl->WaitTime);
         intervaltime.tv_sec = dt / 1000000;
         intervaltime.tv_usec = dt % 1000000;
@@ -172,13 +210,15 @@ void select_loop(
                             &selecttime);
 
             } else {
+                struct timeval deadline =
+                    redraw_deadline(last_redraw, curses_display && !display_changed);
                 gettimeofday(&thistime, NULL);
 
                 if (ctl->Interactive
-                    && timeval_after_or_equal(&thistime, &nextredraw)) {
+                    && timeval_after_or_equal(&thistime, &deadline)) {
                     display_redraw(ctl);
-                    nextredraw = thistime;
-                    timeval_add_usec(&nextredraw, MIN_DISPLAY_REDRAW_USEC);
+                    display_changed = 0;
+                    last_redraw = thistime;
                 }
 
                 if (thistime.tv_sec > lasttime.tv_sec + intervaltime.tv_sec
@@ -196,8 +236,11 @@ void select_loop(
                         }
 
                         /* do not send out batch when we've already initiated grace period */
-                        if (!graceperiod && net_send_batch(ctl))
-                            NumPing++;
+                        if (!graceperiod) {
+                            if (net_send_batch(ctl))
+                                NumPing++;
+                            display_changed = 1;
+                        }
                     }
                 }
 
@@ -241,14 +284,20 @@ void select_loop(
                      * Packet and resolver events must still be handled
                      * immediately; only terminal repainting is capped.
                      */
-                    timeval_subtract(&redrawtime, &nextredraw, &thistime);
+                    deadline = redraw_deadline(last_redraw, curses_display && !display_changed);
+                    timeval_subtract(&redrawtime, &deadline, &thistime);
                     timeval_min(&selecttime, &redrawtime);
                 }
 
                 rv = select(maxfd, (void *) &readfd, NULL, NULL,
                             &selecttime);
             }
-        } while ((rv < 0) && (errno == EINTR));
+        } while ((rv < 0) && (errno == EINTR) && !interrupted);
+
+        if (interrupted) {
+            ctl->Interrupted = 1;
+            return;
+        }
 
         if (rv < 0) {
             error(EXIT_FAILURE, errno, "Select failed");
@@ -319,9 +368,16 @@ void select_loop(
                 ctl->ipinfo_no++;
                 if (ctl->ipinfo_no > ctl->ipinfo_max)
                     ctl->ipinfo_no = 0;
+                set_ipinfo_field(ctl, ctl->ipinfo_no);
                 break;
             case ActionAS:
-                ctl->ipinfo_no = ctl->ipinfo_no ? 0 : ctl->ipinfo_max;
+                if (ctl->ipinfo_no == 0 && ctl->ipinfo_max >= 0)
+                    set_ipinfo_field(ctl, ctl->ipinfo_max);
+                else if (ctl->ipinfo_no == 0) {
+                    ctl->ipinfo_no = -1;
+                    ctl->ipinfo_field_count = 0;
+                } else
+                    set_ipinfo_field(ctl, 0);
                 break;
 #endif
 
@@ -337,6 +393,8 @@ void select_loop(
             }
             anyset = 1;
         }
+        if (anyset)
+            display_changed = 1;
     }
     return;
 }

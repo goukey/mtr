@@ -26,6 +26,7 @@
 #else
 #include "portability/error.h"
 #endif
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,51 @@
 
 char *probe_err;
 
+/*
+    Convert an IPv6 address from text.  The address can be followed by '%'
+    and the name or the index of a network interface, which a link-local
+    address needs.
+*/
+static
+int decode_ip6_address(
+    const char *address_string,
+    struct in6_addr *addr6,
+    uint32_t *scope_id)
+{
+    char ip_text[INET6_ADDRSTRLEN];
+    const char *zone;
+    char *endstr;
+    unsigned long index;
+    size_t ip_length;
+
+    *scope_id = 0;
+
+    zone = strchr(address_string, '%');
+    if (zone == NULL) {
+        return inet_pton(AF_INET6, address_string, addr6) == 1 ? 0 : -1;
+    }
+
+    ip_length = zone - address_string;
+    if (ip_length >= sizeof(ip_text)) {
+        return -1;
+    }
+    memcpy(ip_text, address_string, ip_length);
+    ip_text[ip_length] = 0;
+
+    zone++;
+    index = strtoul(zone, &endstr, 10);
+    if (*endstr != 0) {
+        index = if_nametoindex(zone);
+    }
+
+    *scope_id = index;
+    if (*scope_id == 0 || *scope_id != index) {
+        return -1;
+    }
+
+    return inet_pton(AF_INET6, ip_text, addr6) == 1 ? 0 : -1;
+}
+
 /*  Convert the destination address from text to sockaddr  */
 int decode_address_string(
     int ip_version,
@@ -48,6 +94,7 @@ int decode_address_string(
 {
     struct in_addr addr4;
     struct in6_addr addr6;
+    uint32_t scope_id;
     struct sockaddr_in *sockaddr4;
     struct sockaddr_in6 *sockaddr6;
 
@@ -59,7 +106,7 @@ int decode_address_string(
     if (ip_version == 6) {
         sockaddr6 = (struct sockaddr_in6 *) address;
 
-        if (inet_pton(AF_INET6, address_string, &addr6) != 1) {
+        if (decode_ip6_address(address_string, &addr6, &scope_id)) {
             errno = EINVAL;
             return -1;
         }
@@ -68,7 +115,7 @@ int decode_address_string(
         sockaddr6->sin6_port = 0;
         sockaddr6->sin6_flowinfo = 0;
         sockaddr6->sin6_addr = addr6;
-        sockaddr6->sin6_scope_id = 0;
+        sockaddr6->sin6_scope_id = scope_id;
     } else if (ip_version == 4) {
         sockaddr4 = (struct sockaddr_in *) address;
 
@@ -232,9 +279,11 @@ void format_mpls_string(
             append_pos += strlen(append_pos);
         }
 
-        snprintf(append_pos, buffer_size, "%d,%d,%d,%d",
-                 mpls->label, mpls->traffic_class,
-                 mpls->bottom_of_stack, mpls->ttl);
+        snprintf(append_pos, buffer_size, "%u,%u,%u,%u",
+                 (unsigned int) mpls->label,
+                 (unsigned int) mpls->traffic_class,
+                 (unsigned int) mpls->bottom_of_stack,
+                 (unsigned int) mpls->ttl);
 
         buffer_size -= strlen(append_pos);
         append_pos += strlen(append_pos);
@@ -257,7 +306,6 @@ void respond_to_probe(
     char ip_text[INET6_ADDRSTRLEN];
     char response[COMMAND_BUFFER_SIZE];
     char mpls_str[COMMAND_BUFFER_SIZE];
-    int remaining_size;
     const char *result;
     const char *ip_argument;
 
@@ -283,9 +331,13 @@ void respond_to_probe(
     }
 
     snprintf(response, COMMAND_BUFFER_SIZE,
-             "%d %s %s %s round-trip-time %d",
+             "%d %s %s %s round-trip-time %u",
              probe->token, result, ip_argument, ip_text, round_trip_us);
 
+#if 0
+// This is the old code. I think the new code should do the same, but to be
+// sure, I want one commit with both versions side-by-side. 
+    int remaining_size;
     if (mpls_count) {
         format_mpls_string(mpls_str, COMMAND_BUFFER_SIZE, mpls_count,
                            mpls);
@@ -296,6 +348,19 @@ void respond_to_probe(
         remaining_size = COMMAND_BUFFER_SIZE - strlen(response) - 1;
         strncat(response, mpls_str, remaining_size);
     }
+#else
+    if (mpls_count) {
+        format_mpls_string(mpls_str, COMMAND_BUFFER_SIZE, mpls_count, mpls);
+
+        // Get the current length to use as an offset
+        size_t current_len = strlen(response);
+
+        // snprintf returns the number of chars it *would* have written, 
+        // but it safely stops at COMMAND_BUFFER_SIZE - 1.
+        snprintf(response + current_len, COMMAND_BUFFER_SIZE - current_len, 
+             " mpls %s", mpls_str);
+    }
+#endif
 
     puts(response);
     free_probe(net_state, probe);
@@ -317,7 +382,7 @@ int find_source_addr(
     const struct sockaddr_storage *destaddr)
 {
     int sock;
-    int len;
+    socklen_t len;
     struct sockaddr_storage dest_with_port;
 #ifdef __linux__
     // The Linux code needs these.
