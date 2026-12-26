@@ -1,4 +1,4 @@
-name: Build and Release mtr (x86_64 Static)
+name: Build and Release mtr (Static)
 
 on:
   push:
@@ -9,8 +9,18 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      version: ${{ steps.mtr_version.outputs.version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -21,7 +31,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y autotools-dev automake libncurses5-dev make gcc
-          sudo apt-get install -y gh
 
       - name: Bootstrap
         run: ./bootstrap.sh
@@ -32,6 +41,9 @@ jobs:
 
       - name: Build
         run: make -j$(nproc)
+
+      - name: Verify static binaries
+        run: file mtr mtr-packet
 
       - name: Get mtr version
         id: mtr_version
@@ -44,33 +56,35 @@ jobs:
           mkdir -p release
           cp mtr mtr-packet release/
           strip release/mtr release/mtr-packet
+          tar -czvf release/mtr-static-${{ matrix.arch }}.tar.gz -C release/ mtr mtr-packet
 
-          # 将两个文件打包为 .tar.gz
-          tar -czvf release/mtr-static-x86_64.tar.gz -C release/ mtr mtr-packet
-
-      - name: Upload artifact (for debugging)
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mtr-static-x86_64
-          path: release/mtr-static-x86_64.tar.gz
+          name: mtr-static-${{ matrix.arch }}
+          path: release/mtr-static-${{ matrix.arch }}.tar.gz
 
-      - name: List release directory files
-        run: ls -l release
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
-      - name: Check if tar file exists
+      - name: Check release files
         run: |
-          if [ -f release/mtr-static-x86_64.tar.gz ]; then
-            echo "Tar file exists."
-          else
-            echo "Tar file does not exist."
-            exit 1
-          fi
+          ls -l dist
+          test -f dist/mtr-static-x86_64.tar.gz
+          test -f dist/mtr-static-arm64.tar.gz
 
       - name: Delete existing release and tag (including drafts)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v${{ steps.mtr_version.outputs.version }}"
+          TAG="v${{ needs.build.outputs.version }}"
           IDS=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .id")
           for ID in $IDS; do
             echo "Deleting release id=$ID tag=$TAG"
@@ -82,13 +96,15 @@ jobs:
         id: create_release
         uses: softprops/action-gh-release@v2.2.1
         with:
-          tag_name: v${{ steps.mtr_version.outputs.version }}
-          name: "mtr Static Build (v${{ steps.mtr_version.outputs.version }})"
+          tag_name: v${{ needs.build.outputs.version }}
+          name: "mtr Static Build (v${{ needs.build.outputs.version }})"
           body: |
             **静态编译的 mtr 工具包（包含 `mtr` 和 `mtr-packet`）**
-            - 架构: x86_64
-            - 编译时间: ${{ github.run_created_at }}
+            - x86_64: `mtr-static-x86_64.tar.gz`
+            - arm64: `mtr-static-arm64.tar.gz`
             - Commit: [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
-          files: release/mtr-static-x86_64.tar.gz
+          files: |
+            dist/mtr-static-x86_64.tar.gz
+            dist/mtr-static-arm64.tar.gz
           draft: false
           prerelease: false
