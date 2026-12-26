@@ -5,6 +5,9 @@ on:
     branches: [ "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
@@ -63,15 +66,17 @@ jobs:
             exit 1
           fi
 
-      - name: Delete existing release and tag
+      - name: Delete existing release and tag (including drafts)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          RELEASE_ID=$(gh api repos/${{ github.repository }}/releases/tags/v${{ steps.mtr_version.outputs.version }} --jq '.id' 2>/dev/null || echo '')
-          if [ -n "$RELEASE_ID" ]; then
-            gh release delete v${{ steps.mtr_version.outputs.version }} -y
-            git push --delete origin v${{ steps.mtr_version.outputs.version }}
-          fi
+          TAG="v${{ steps.mtr_version.outputs.version }}"
+          IDS=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .id")
+          for ID in $IDS; do
+            echo "Deleting release id=$ID tag=$TAG"
+            gh api -X DELETE "repos/${{ github.repository }}/releases/$ID"
+          done
+          gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/$TAG" 2>/dev/null || true
 
       - name: Create GitHub Release
         id: create_release
